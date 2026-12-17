@@ -118,7 +118,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     statusMessage = message
                 )
             }
-            clearStatusAfterDelay()
+            // Capture confirmations now carry the Crystal Report (frames / measured noise /
+            // alignment confidence), so they get a longer beat on screen than a plain toast.
+            clearStatusAfterDelay(4200L)
         },
         onError = { err ->
             _uiState.update {
@@ -695,9 +697,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         clearStatusAfterDelay()
     }
 
-    private fun clearStatusAfterDelay() {
+    private fun clearStatusAfterDelay(delayMs: Long = 2400L) {
         viewModelScope.launch {
-            delay(2400L)
+            delay(delayMs)
             _uiState.update { it.copy(statusMessage = null) }
         }
     }

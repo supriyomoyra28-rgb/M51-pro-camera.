@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.min
+import kotlin.math.sqrt
 
 /**
  * Hardware-JPEG Multi-Frame Fusion Engine for the Samsung Galaxy M51 (Snapdragon 730G).
@@ -21,15 +22,27 @@ import kotlin.math.min
  *
  *  1) Sharpness-gated anchor selection (drops motion-smeared frames).
  *  2) Pyramid block-matching sub-pixel alignment against the anchor (handheld micro-shake
- *     becomes extra sampling positions -> genuine super-resolution, not just averaging).
- *  3) Robust huber-weighted merge with a hard outlier gate so moving subjects never ghost.
- *  4) Confidence-weighted chroma merge + luminance-guided 5x5 chroma bilateral filter.
- *  5) Edge-masked adaptive deconvolution (flat sky / skin are protected from noise boost).
- *  6) Streamed BT.601 YUV -> RGB written straight into the output Bitmap.
+ *     becomes extra sampling positions, so the merge reduces aliasing instead of merely
+ *     averaging it away).
+ *  3) **Self-calibrating noise model** - the shot measures its own sensor noise from the
+ *     disagreement between its own aligned frames, and retunes the merge to that number.
+ *  4) **Per-tile consensus motion mask** - tiles where the frames disagree far beyond the
+ *     measured noise are treated as moving and fused from the anchor only, so a walking
+ *     person or a waving leaf can never ghost while static texture still gets the full
+ *     multi-frame treatment.
+ *  5) Robust huber-weighted merge with a hard outlier gate.
+ *  6) Confidence-weighted chroma merge + luminance-guided 5x5 chroma bilateral filter.
+ *  7) Edge-masked adaptive deconvolution (flat sky / skin are protected from noise boost).
+ *  8) Streamed BT.601 YUV -> RGB written straight into the output Bitmap.
+ *
+ * Every run also produces a [FusionReport] - frames used, measured noise, alignment
+ * confidence and how much of the frame was moving - which the camera surface prints next
+ * to the save confirmation. No other camera tells you what its engine actually did.
  *
  * Memory discipline is deliberate: frames are decoded to compact byte planes and recycled
  * before the float working buffers are allocated, so a 4-frame 16MP burst peaks near 210 MB
- * instead of the ~420 MB a naive IntArray pipeline would need on this device.
+ * instead of the ~420 MB a naive IntArray pipeline would need on this device. The noise and
+ * motion passes only ever touch subsampled tiles, so they cost bytes, not megabytes.
  *
  * The engine is colour-neutral on purpose: it never applies a tone curve or colour science,
  * so the existing single-frame ISP chain (Tri-Engine colour, XML tuning, Night Sight polish,
@@ -40,12 +53,54 @@ object MultiFrameJpegEngine {
     /** Capture / fusion flavour. Tuning differs per mode. */
     enum class BurstKind { PHOTO, ZOOM, PORTRAIT, NIGHT }
 
+    /**
+     * What the engine learned about this particular shot. Purely informational - it never
+     * changes how the frame is saved, it is what gets printed on the completion toast.
+     *
+     * @param noiseSigma   single-frame temporal noise sigma measured in 8-bit luma units.
+     *                     ~2-6 = clean daylight, 8-14 = indoor, 18+ = a genuinely hard night shot.
+     * @param meanConfidence 0..1 pyramid alignment confidence averaged over the non-anchor frames.
+     * @param movingPercent  share of the frame that the consensus mask classified as moving and
+     *                      therefore fused from the anchor only.
+     */
+    data class FusionReport(
+        val framesRequested: Int,
+        val framesUsed: Int,
+        val noiseSigma: Float,
+        val meanConfidence: Float,
+        val movingPercent: Int
+    ) {
+        /** Compact pro readout, e.g. `4F · σ9.2 · 94%`. */
+        fun badge(): String {
+            val conf = (meanConfidence * 100f).toInt().coerceIn(0, 100)
+            val sigma10 = (noiseSigma * 10f).toInt().coerceIn(0, 999)
+            return buildString {
+                append(framesUsed)
+                append("F · σ")
+                append(sigma10 / 10)
+                append('.')
+                append(sigma10 % 10)
+                append(" · ")
+                append(conf)
+                append('%')
+            }
+        }
+    }
+
+    /** Result of a fusion run: the picture plus the evidence for it. */
+    data class FusionResult(val bitmap: Bitmap, val report: FusionReport)
+
     private class MergedPlanes(
         val y: FloatArray,
         val u: ByteArray,
         val v: ByteArray,
         val width: Int,
         val height: Int
+    )
+
+    private class MergeOutcome(
+        val planes: MergedPlanes,
+        val report: FusionReport
     )
 
     private class MergeTuning(
@@ -57,9 +112,9 @@ object MultiFrameJpegEngine {
     )
 
     /**
-     * Per-mode robustness: night frames carry far more photon noise, so the outlier gate and
-     * merge sigma must widen or every pixel would be rejected and fusion would degrade to a
-     * single frame. Zoom/portrait keep a tighter gate to protect fine detail from ghosting.
+     * Per-mode robustness prior. These are no longer the values actually used - they are the
+     * centre of the window the measured noise is clamped into, so a bad measurement can never
+     * run away but a bright daylight shot and a night street still get different merges.
      */
     private fun tuningFor(kind: BurstKind): MergeTuning = when (kind) {
         BurstKind.NIGHT -> MergeTuning(sigma = 34f, lumaReject = 74f, anchorWeight = 1.40f, chromaSigma = 30f, chromaReject = 98f)
@@ -73,8 +128,10 @@ object MultiFrameJpegEngine {
         return FloatArray(256) { d -> exp(-(d * d) * inv) }
     }
 
-    /**
-     * Full-range BT.601 RGB -> 4:2:0 YUV snapshot of an already upright, already mirrored
+    /** Consensus tile edge length. 32px is coarse enough to be noise-robust, fine enough for limbs. */
+    private const val TILE = 32
+
+    /** Full-range BT.601 RGB -> 4:2:0 YUV snapshot of an already upright, already mirrored
      * bitmap. Callers decode with the exact same orientation settings for every burst frame
      * so the planes line up pixel-for-pixel before alignment runs.
      */
@@ -124,7 +181,7 @@ object MultiFrameJpegEngine {
     }
 
     /**
-     * Fuses a hardware JPEG burst into one colour-neutral bitmap.
+     * Fuses a hardware JPEG burst into one colour-neutral bitmap plus a [FusionReport].
      *
      * @param jpegs   captured JPEG payloads, newest last is irrelevant - any order works.
      * @param decode  orientation-consistent decoder owned by the camera controller.
@@ -142,25 +199,26 @@ object MultiFrameJpegEngine {
         noiseFloor: Float,
         chromaDenoise: Float,
         onProgress: (Float) -> Unit
-    ): Bitmap = withContext(Dispatchers.Default) {
+    ): FusionResult = withContext(Dispatchers.Default) {
         require(jpegs.isNotEmpty()) { "JPEG burst cannot be empty" }
         onProgress(0.04f)
-        val merged = mergeStage(jpegs, decode, kind, onProgress)
-        val out = renderStage(merged, sharpness, noiseFloor, chromaDenoise, onProgress)
+        val outcome = mergeStage(jpegs, decode, kind, onProgress)
+        val out = renderStage(outcome.planes, sharpness, noiseFloor, chromaDenoise, onProgress)
         onProgress(1.0f)
-        out
+        FusionResult(out, outcome.report)
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Stage 1: decode -> align -> robust merge. The frame list is a local of this function only,
-    // so every byte plane is unreachable (and collectible) before the float buffers grow.
+    // Stage 1: decode -> align -> self-calibrate -> motion gate -> robust merge. The frame list is
+    // a local of this function only, so every byte plane is unreachable (and collectible) before
+    // the float buffers grow.
     // ---------------------------------------------------------------------------------------------
     private suspend fun mergeStage(
         jpegs: List<ByteArray>,
         decode: (ByteArray) -> Bitmap,
         kind: BurstKind,
         onProgress: (Float) -> Unit
-    ): MergedPlanes {
+    ): MergeOutcome {
         val decoded = ArrayList<YuvFrameSnapshot>(jpegs.size)
         for (i in jpegs.indices) {
             currentCoroutineContext().ensureActive()
@@ -180,7 +238,7 @@ object MultiFrameJpegEngine {
         val refH = decoded.maxOf { it.height }
         val frames = decoded.filter { it.width == refW && it.height == refH }
         if (frames.isEmpty()) error("Burst frames have inconsistent sizes")
-        onProgress(0.16f)
+        onProgress(0.14f)
 
         val w = refW
         val h = refH
@@ -188,7 +246,7 @@ object MultiFrameJpegEngine {
         val uvH = h shr 1
         val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
 
-        // 1. Sharpest-frame anchor gate (gyro is 0 for JPEG frames, so pure Laplacian energy).
+        // 1. Sharpest-frame anchor gate (JPEG frames carry no gyro, so pure Laplacian energy).
         val anchorIdx = frames.indices.maxByOrNull { sharpnessScore(frames[it]) } ?: 0
         val anchor = frames[anchorIdx]
 
@@ -204,16 +262,43 @@ object MultiFrameJpegEngine {
                 }
             }.awaitAll()
         }
-        onProgress(0.32f)
+        onProgress(0.28f)
+
+        val tilesX = (w + TILE - 1) / TILE
+        val tilesY = (h + TILE - 1) / TILE
+
+        // 3. SELF-CALIBRATION: read the sensor noise straight off this shot's own frames.
+        //    Two independent samples of the same static surface differ by sqrt(2)*sigma, so the
+        //    spread of (frame - anchor) inside quiet tiles IS the noise - no lookup table needed.
+        val measuredSigma = measureTemporalNoise(anchor, frames, shifts, anchorIdx, w, h, tilesX, tilesY)
+        onProgress(0.34f)
+
+        // 4. CONSENSUS MOTION MASK: tiles that disagree far beyond the measured noise are moving.
+        val motionMask = buildMotionMask(anchor, frames, shifts, anchorIdx, w, h, tilesX, tilesY, measuredSigma)
+        var movingTiles = 0
+        for (m in motionMask) if (m) movingTiles++
+        val movingPercent = if (motionMask.isEmpty()) 0 else (movingTiles * 100) / motionMask.size
 
         val tuning = tuningFor(kind)
-        val lumaLut = buildWeightLut(tuning.sigma)
+        // The weight LUT is driven by the difference of two noisy samples, so its input spread is
+        // sqrt(2)*sigma. Clamping into a window around the tuned prior keeps the adaptivity honest:
+        // a panning shot or a compression artefact can soften the merge a little, never wreck it.
+        val pairSigma = measuredSigma * 1.41421356f
+        val sigma = if (measuredSigma > 1f) {
+            pairSigma.coerceIn(tuning.sigma * 0.70f, tuning.sigma * 1.80f)
+        } else {
+            tuning.sigma
+        }
+        val lumaLut = buildWeightLut(sigma)
         val chromaLut = buildWeightLut(tuning.chromaSigma)
         val anchorY = anchor.yPlane
         val anchorU = anchor.uPlane
         val anchorV = anchor.vPlane
 
-        // 3. Robust luma merge: anchor-weighted, huber-damped, hard outlier gate.
+        val confidenceSum = shifts.fold(0f) { acc, s -> acc + s.confidence }
+        val meanConfidence = if (shifts.isEmpty()) 1f else confidenceSum / shifts.size
+
+        // 5. Robust luma merge: anchor-weighted, huber-damped, hard outlier gate, motion-gated.
         val mergedY = FloatArray(w * h)
         coroutineScope {
             val rowsPerWorker = (h + workers - 1) / workers
@@ -224,20 +309,26 @@ object MultiFrameJpegEngine {
                     for (y in yStart until yEnd) {
                         if (((y and 31) == 0)) currentCoroutineContext().ensureActive()
                         val rowOff = y * w
+                        val tileRow = (y / TILE) * tilesX
                         for (x in 0 until w) {
                             val ay = (anchorY[rowOff + x].toInt() and 0xFF).toFloat()
                             var acc = ay * tuning.anchorWeight
                             var wSum = tuning.anchorWeight
-                            for (fIdx in frames.indices) {
-                                if (fIdx == anchorIdx) continue
-                                val sh = shifts[fIdx]
-                                val sample = sampleBilinear(frames[fIdx].yPlane, w, h, x + sh.dx, y + sh.dy)
-                                val diff = abs(sample - ay)
-                                if (diff > tuning.lumaReject) continue
-                                val huber = if (diff <= 12f) 1f else (12f / diff).coerceIn(0.05f, 1f)
-                                val weight = lumaLut[diff.toInt().coerceIn(0, 255)] * sh.confidence * huber
-                                acc += sample * weight
-                                wSum += weight
+                            // Moving tiles are fused from the anchor alone: a crisp subject beats
+                            // an averaged one, and the outlier gate could not have saved us here
+                            // because a shifted texture still "matches" well enough to be let in.
+                            if (!motionMask[tileRow + (x / TILE)]) {
+                                for (fIdx in frames.indices) {
+                                    if (fIdx == anchorIdx) continue
+                                    val sh = shifts[fIdx]
+                                    val sample = sampleBilinear(frames[fIdx].yPlane, w, h, x + sh.dx, y + sh.dy)
+                                    val diff = abs(sample - ay)
+                                    if (diff > tuning.lumaReject) continue
+                                    val huber = if (diff <= 12f) 1f else (12f / diff).coerceIn(0.05f, 1f)
+                                    val weight = lumaLut[diff.toInt().coerceIn(0, 255)] * sh.confidence * huber
+                                    acc += sample * weight
+                                    wSum += weight
+                                }
                             }
                             mergedY[rowOff + x] = if (wSum > 1e-4f) {
                                 (acc / wSum).coerceIn(0f, 255f)
@@ -251,7 +342,7 @@ object MultiFrameJpegEngine {
         }
         onProgress(0.56f)
 
-        // 4. Confidence-weighted chroma merge into compact byte planes.
+        // 6. Confidence-weighted chroma merge into compact byte planes (motion-gated the same way).
         val mergedU = ByteArray(uvW * uvH)
         val mergedV = ByteArray(uvW * uvH)
         coroutineScope {
@@ -262,28 +353,31 @@ object MultiFrameJpegEngine {
                 async(Dispatchers.Default) {
                     for (y in yStart until yEnd) {
                         val rowOff = y * uvW
+                        val tileRow = (y * 2 / TILE) * tilesX
                         for (x in 0 until uvW) {
                             val au = (anchorU[rowOff + x].toInt() and 0xFF).toFloat()
                             val av = (anchorV[rowOff + x].toInt() and 0xFF).toFloat()
                             var uAcc = au * tuning.anchorWeight
                             var vAcc = av * tuning.anchorWeight
                             var wSum = tuning.anchorWeight
-                            for (fIdx in frames.indices) {
-                                if (fIdx == anchorIdx) continue
-                                val sh = shifts[fIdx]
-                                // Sub-pixel chroma sampling: integer snapping quantises the shift to
-                                // whole chroma samples, which shows up as colour blotching on fine,
-                                // high-saturation detail once the frames are merged.
-                                val csx = x + sh.dx * 0.5f
-                                val csy = y + sh.dy * 0.5f
-                                val fu = sampleBilinear(frames[fIdx].uPlane, uvW, uvH, csx, csy)
-                                val fv = sampleBilinear(frames[fIdx].vPlane, uvW, uvH, csx, csy)
-                                val cDiff = abs(fu - au) + abs(fv - av)
-                                if (cDiff > tuning.chromaReject) continue
-                                val wc = chromaLut[cDiff.toInt().coerceIn(0, 255)] * sh.confidence
-                                uAcc += fu * wc
-                                vAcc += fv * wc
-                                wSum += wc
+                            if (!motionMask[tileRow + ((x * 2) / TILE)]) {
+                                for (fIdx in frames.indices) {
+                                    if (fIdx == anchorIdx) continue
+                                    val sh = shifts[fIdx]
+                                    // Sub-pixel chroma sampling: integer snapping quantises the shift to
+                                    // whole chroma samples, which shows up as colour blotching on fine,
+                                    // high-saturation detail once the frames are merged.
+                                    val csx = x + sh.dx * 0.5f
+                                    val csy = y + sh.dy * 0.5f
+                                    val fu = sampleBilinear(frames[fIdx].uPlane, uvW, uvH, csx, csy)
+                                    val fv = sampleBilinear(frames[fIdx].vPlane, uvW, uvH, csx, csy)
+                                    val cDiff = abs(fu - au) + abs(fv - av)
+                                    if (cDiff > tuning.chromaReject) continue
+                                    val wc = chromaLut[cDiff.toInt().coerceIn(0, 255)] * sh.confidence
+                                    uAcc += fu * wc
+                                    vAcc += fv * wc
+                                    wSum += wc
+                                }
                             }
                             mergedU[rowOff + x] = (uAcc / wSum).coerceIn(0f, 255f).toInt().toByte()
                             mergedV[rowOff + x] = (vAcc / wSum).coerceIn(0f, 255f).toInt().toByte()
@@ -293,7 +387,141 @@ object MultiFrameJpegEngine {
             }.awaitAll()
         }
 
-        return MergedPlanes(mergedY, mergedU, mergedV, w, h)
+        val report = FusionReport(
+            framesRequested = jpegs.size,
+            framesUsed = frames.size,
+            noiseSigma = measuredSigma,
+            meanConfidence = meanConfidence,
+            movingPercent = movingPercent
+        )
+        return MergeOutcome(MergedPlanes(mergedY, mergedU, mergedV, w, h), report)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Self-calibration: how noisy was THIS shot?
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Measures single-frame temporal noise from the disagreement between aligned frames.
+     *
+     * Tiles that are moving or misaligned inflate the spread, so the estimator takes the
+     * **median** over all tiles rather than the mean - as long as less than half the frame is
+     * moving (always true for a handheld still) the median lands squarely on the sensor noise.
+     * Tiles with a large systematic offset are dropped outright as an extra belt-and-braces.
+     */
+    private fun measureTemporalNoise(
+        anchor: YuvFrameSnapshot,
+        frames: List<YuvFrameSnapshot>,
+        shifts: List<IspImageProcessor.PyramidShift>,
+        anchorIdx: Int,
+        w: Int,
+        h: Int,
+        tilesX: Int,
+        tilesY: Int
+    ): Float {
+        if (frames.size < 2) return 0f
+        val ay = anchor.yPlane
+        val estimates = FloatArray(tilesX * tilesY)
+        var total = 0
+        for (ty in 0 until tilesY) {
+            val y0 = ty * TILE
+            val y1 = min(y0 + TILE, h)
+            for (tx in 0 until tilesX) {
+                val x0 = tx * TILE
+                val x1 = min(x0 + TILE, w)
+                var n = 0
+                var s = 0.0
+                var s2 = 0.0
+                var y = y0
+                while (y < y1) {
+                    val rowOff = y * w
+                    var x = x0
+                    while (x < x1) {
+                        val base = (ay[rowOff + x].toInt() and 0xFF).toFloat()
+                        for (fIdx in frames.indices) {
+                            if (fIdx == anchorIdx) continue
+                            val sh = shifts[fIdx]
+                            val d = sampleBilinear(frames[fIdx].yPlane, w, h, x + sh.dx, y + sh.dy) - base
+                            s += d
+                            s2 += d * d
+                            n++
+                        }
+                        x += 3
+                    }
+                    y += 3
+                }
+                if (n >= 12) {
+                    val mean = s / n
+                    val variance = (s2 / n) - (mean * mean)
+                    // |mean| > 8 means the tile has a systematic offset (motion / parallax), not noise.
+                    if (variance > 0.0 && abs(mean) < 8.0) {
+                        // var(frame - anchor) = 2 * sigma^2 for independent samples.
+                        estimates[total] = (sqrt(variance) / 1.41421356).toFloat()
+                        total++
+                    }
+                }
+            }
+        }
+        if (total == 0) return 0f
+        val sorted = estimates.copyOfRange(0, total).sortedArray()
+        val median = sorted[total / 2]
+        // A "perfect" measurement below 1 means the frames are effectively identical - treat as
+        // no measurement so the tuned prior is used instead of collapsing the weight LUT.
+        return if (median < 1f) 0f else median.coerceAtMost(90f)
+    }
+
+    /**
+     * Tiles whose aligned frames disagree far beyond the measured noise are moving. Returns a
+     * tile grid of booleans (true = moving) used to gate both the luma and the chroma merge.
+     */
+    private fun buildMotionMask(
+        anchor: YuvFrameSnapshot,
+        frames: List<YuvFrameSnapshot>,
+        shifts: List<IspImageProcessor.PyramidShift>,
+        anchorIdx: Int,
+        w: Int,
+        h: Int,
+        tilesX: Int,
+        tilesY: Int,
+        noiseSigma: Float
+    ): BooleanArray {
+        val mask = BooleanArray(tilesX * tilesY)
+        if (frames.size < 2 || noiseSigma <= 0f) return mask
+        val ay = anchor.yPlane
+        // Mean |difference| of two independent Gaussian samples is ~1.13 * sigma. Anything
+        // consistently above ~2.6x that is a real structural disagreement, not photon noise.
+        val threshold = noiseSigma * 3.0f + 3.0f
+        for (ty in 0 until tilesY) {
+            val y0 = ty * TILE
+            val y1 = min(y0 + TILE, h)
+            for (tx in 0 until tilesX) {
+                val x0 = tx * TILE
+                val x1 = min(x0 + TILE, w)
+                var n = 0
+                var absSum = 0.0
+                var y = y0
+                while (y < y1) {
+                    val rowOff = y * w
+                    var x = x0
+                    while (x < x1) {
+                        val base = (ay[rowOff + x].toInt() and 0xFF).toFloat()
+                        for (fIdx in frames.indices) {
+                            if (fIdx == anchorIdx) continue
+                            val sh = shifts[fIdx]
+                            absSum += abs(sampleBilinear(frames[fIdx].yPlane, w, h, x + sh.dx, y + sh.dy) - base)
+                            n++
+                        }
+                        x += 3
+                    }
+                    y += 3
+                }
+                if (n >= 8) {
+                    val meanAbs = (absSum / n).toFloat()
+                    mask[ty * tilesX + tx] = meanAbs > threshold
+                }
+            }
+        }
+        return mask
     }
 
     // ---------------------------------------------------------------------------------------------

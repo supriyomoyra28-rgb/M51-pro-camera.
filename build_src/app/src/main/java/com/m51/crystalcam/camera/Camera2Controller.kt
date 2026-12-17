@@ -926,11 +926,16 @@ class Camera2Controller(
         val streamPixels = (jpegReader?.width ?: 0).toLong() * (jpegReader?.height ?: 0).toLong()
         val multiFrameAllowed = streamPixels in 1L..20_000_000L && !wantRaw
         val health = M51HealthGuard.inspect(context)
+        // ADAPTIVE CAPTURE: photon noise grows with ISO, so a shot that is actually dark asks
+        // for one extra frame and buys back sqrt(N) averaging for roughly 150ms of shutter
+        // time. Every mode keeps a hard cap so the byte-plane working set never exceeds the
+        // proven 4-frame / ~210MB budget on this device.
+        val lowLightBoost = if (!health.isThrottled && lastLiveReadout.iso >= 1500) 1 else 0
         val burstCount = when {
             !multiFrameAllowed -> 1
-            applyPortraitBokeh -> if (health.isThrottled) 1 else 2
+            applyPortraitBokeh -> if (health.isThrottled) 1 else (2 + lowLightBoost).coerceAtMost(3)
             currentZoomFactor >= 2.0f -> if (health.isThrottled) 3 else 4
-            else -> if (health.isThrottled) 2 else 3
+            else -> if (health.isThrottled) 2 else (3 + lowLightBoost).coerceAtMost(4)
         }
         // Equal-EV frames: pure temporal fusion (noise down ~sqrt(N), sub-pixel detail up).
         // Highlight recovery stays with the existing Tri-Engine ACES shoulder, which costs
@@ -1028,6 +1033,10 @@ class Camera2Controller(
 
         activeCaptureJob = scope.launch(Dispatchers.Default) {
             var completedOk = false
+            // Filled in by the fusion engine and printed on the save confirmation so the shot
+            // tells you what the engine actually did with it. Declared OUTSIDE the withTimeout
+            // block below because that is where it is read.
+            var fusionBadge: String? = null
             try {
                 val savedUri = withTimeout(captureWatchdogMs) {
                     val jpegs: List<ByteArray> = if (burstState != null) {
@@ -1072,7 +1081,7 @@ class Camera2Controller(
                             // (0.45 zoom / selfie / DSLR, 0.60 bokeh, 0.90 save) only ever move
                             // the indicator forward.
                             onCaptureProgress(0.18f, fusionTag)
-                            bmp = MultiFrameJpegEngine.fuseJpegBurst(
+                            val fused = MultiFrameJpegEngine.fuseJpegBurst(
                                 jpegs = jpegs,
                                 decode = { jb ->
                                     decodeUprightBitmap(
@@ -1089,6 +1098,8 @@ class Camera2Controller(
                                 chromaDenoise = xml.chromaDenoise,
                                 onProgress = { p -> onCaptureProgress(0.18f + p * 0.22f, fusionTag) }
                             )
+                            bmp = fused.bitmap
+                            fusionBadge = fused.report.badge()
                         } else {
                             bmp = decodeUprightBitmap(bytes, profile.sensorOrientation, profile.isFront, keepFullRes = keepNativeHighRes)
                         }
@@ -1231,21 +1242,26 @@ class Camera2Controller(
                 }
 
                 completedOk = true
+                // Driven by whether fusion ACTUALLY ran, not by how many frames we asked for:
+                // a burst the HAL degraded to one frame should not claim to have been fused.
+                val baseLabel = when {
+                    applyPortraitBokeh ->
+                        if (fusionBadge != null) "Portrait Crystal Saved" else "Portrait Bokeh Saved"
+                    !profile.isFront && currentZoomFactor >= 2.0f ->
+                        if (fusionBadge != null) {
+                            "Crystal ${String.format("%.1f", currentZoomFactor)}x Saved"
+                        } else {
+                            "Zoom ${String.format("%.1f", currentZoomFactor)}x Saved"
+                        }
+                    fusionBadge != null -> "Crystal Saved"
+                    wantRaw -> "Saved JPEG + DNG"
+                    else -> "Saved ${profile.label}"
+                }
+                // The Crystal Report: frames used, the noise this shot actually measured and how
+                // confidently the frames lined up. Appended only when fusion really ran.
                 onCaptureComplete(
                     savedUri,
-                    when {
-                        applyPortraitBokeh ->
-                            if (burstCount > 1) "Portrait Crystal ${burstCount}F Saved" else "Portrait Bokeh Saved"
-                        !profile.isFront && currentZoomFactor >= 2.0f ->
-                            if (burstCount > 1) {
-                                "Crystal ${String.format("%.1f", currentZoomFactor)}x ${burstCount}F Saved"
-                            } else {
-                                "Zoom ${String.format("%.1f", currentZoomFactor)}x Saved"
-                            }
-                        burstCount > 1 -> "Crystal ${burstCount}F Saved"
-                        wantRaw -> "Saved JPEG + DNG"
-                        else -> "Saved ${profile.label}"
-                    }
+                    fusionBadge?.let { "$baseLabel · $it" } ?: baseLabel
                 )
             } catch (_: TimeoutCancellationException) {
                 runCatching { captureSession?.abortCaptures() }
@@ -1521,10 +1537,14 @@ class Camera2Controller(
         val streamPixels = (jReader.width * jReader.height).toLong()
         val fastStream = streamPixels in 1L..20_000_000L
         val health = M51HealthGuard.inspect(context)
+        // Same adaptive rule as the still paths: a genuinely dark night shot earns a fourth
+        // frame, a lit street keeps the faster three. Capped at 4 to stay inside the ~210MB
+        // byte-plane budget this device has proven it can hold.
+        val nightBoost = if (!health.isThrottled && lastLiveReadout.iso >= 1500) 1 else 0
         val nightFrames = when {
             !fastStream -> 1
             health.isThrottled -> 2
-            else -> 3
+            else -> (3 + nightBoost).coerceAtMost(4)
         }
         val evOffsets = FloatArray(nightFrames) { 0f }
         val burstState: JpegBurstState? = if (nightFrames > 1) {
@@ -1580,10 +1600,20 @@ class Camera2Controller(
 
         activeCaptureJob = scope.launch(Dispatchers.Default) {
             var completedOk = false
+            // Same scoping rule as the still path: declared outside withTimeout because the
+            // completion toast below reads it after that block returns.
+            var fusionBadge: String? = null
             try {
-                val savedUri = withTimeout(11_000L) {
+                val savedUri = withTimeout(if (nightFrames >= 4) 13_000L else 11_000L) {
                     val jpegs: List<ByteArray> = if (burstState != null) {
-                        awaitJpegBurst(burstState, if (nightFrames > 2) 5000L else 3600L)
+                        awaitJpegBurst(
+                            burstState,
+                            when {
+                                nightFrames >= 4 -> 6400L
+                                nightFrames > 2 -> 5000L
+                                else -> 3600L
+                            }
+                        )
                     } else {
                         listOf(withTimeout(2600L) { jpegDeferred.await() })
                     }
@@ -1601,7 +1631,7 @@ class Camera2Controller(
                     var bmp: Bitmap
                     if (jpegs.size > 1) {
                         onCaptureProgress(0.32f, mergeLabel)
-                        bmp = MultiFrameJpegEngine.fuseJpegBurst(
+                        val fused = MultiFrameJpegEngine.fuseJpegBurst(
                             jpegs = jpegs,
                             decode = { jb ->
                                 decodeUprightBitmap(jb, profile.sensorOrientation, profile.isFront, keepFullRes = false)
@@ -1612,6 +1642,8 @@ class Camera2Controller(
                             chromaDenoise = xml.chromaDenoise,
                             onProgress = { p -> onCaptureProgress(0.32f + p * 0.24f, mergeLabel) }
                         )
+                        bmp = fused.bitmap
+                        fusionBadge = fused.report.badge()
                     } else {
                         bmp = decodeUprightBitmap(jpegs[0], profile.sensorOrientation, profile.isFront, keepFullRes = false)
                     }
@@ -1657,7 +1689,8 @@ class Camera2Controller(
                 completedOk = true
                 onCaptureComplete(
                     savedUri,
-                    if (nightFrames > 1) "Night Sight ${nightFrames}F Saved" else "Night Sight Saved"
+                    fusionBadge?.let { "Night Sight Saved · $it" }
+                        ?: if (nightFrames > 1) "Night Sight ${nightFrames}F Saved" else "Night Sight Saved"
                 )
             } catch (_: TimeoutCancellationException) {
                 runCatching { captureSession?.abortCaptures() }
