@@ -2,7 +2,7 @@ name: Build M51 CrystalClear ProCam APK
 
 on:
   push:
-    branches: [ main ]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -15,10 +15,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unzip M51CrystalClearProCam.zip
+      # `build_src/` is the readable source of truth. Fall back to the packaged
+      # archive only if the source tree is missing so old checkouts still build.
+      - name: Prepare sources
         run: |
-          rm -rf build_src
-          unzip -o M51CrystalClearProCam.zip -d build_src
+          if [ ! -d build_src/app ]; then
+            rm -rf build_src
+            unzip -o M51CrystalClearProCam.zip -d build_src
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -41,11 +45,51 @@ jobs:
           gradle wrapper --gradle-version 8.5
           chmod +x ./gradlew
           ./gradlew assembleDebug --no-daemon --stacktrace
-          cp app/build/outputs/apk/debug/app-debug.apk ../M51-CrystalClear-ProCam-v3.0.apk
+          mkdir -p ../dist
+          cp app/build/outputs/apk/debug/app-debug.apk ../dist/M51-CrystalClear-ProCam-v4.8.0.apk
 
-      - name: Publish APK to GitHub Releases
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: M51-CrystalClear-ProCam-v4.8.0
+          path: dist/M51-CrystalClear-ProCam-v4.8.0.apk
+          if-no-files-found: error
+
+      - name: Publish Versioned Release
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.0-${{ github.run_number }}
-          name: M51 CrystalClear ProCam v3.0 (Build ${{ github.run_number }})
-          files: M51-CrystalClear-ProCam-v3.0.apk
+          tag_name: v4.8.0-${{ github.run_number }}
+          name: M51 CrystalClear ProCam v4.8.0 (Build ${{ github.run_number }})
+          files: dist/M51-CrystalClear-ProCam-v4.8.0.apk
+
+      # The in-app OtaUpdateManager polls releases/latest for this manifest.
+      - name: Prepare Latest OTA Manifest
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        continue-on-error: true
+        run: |
+          cp dist/M51-CrystalClear-ProCam-v4.8.0.apk dist/M51CrystalClearPro-latest.apk
+          VCODE=$(grep -E 'versionCode\s*=' build_src/app/build.gradle.kts | head -n1 | grep -oE '[0-9]+')
+          VNAME=$(grep -E 'versionName\s*=' build_src/app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          cat <<JSON > dist/ota-manifest.json
+          {
+            "versionCode": ${VCODE:-28},
+            "versionName": "${VNAME:-4.8.0}",
+            "apkUrl": "https://github.com/${{ github.repository }}/releases/download/latest/M51CrystalClearPro-latest.apk",
+            "changelog": "M51 CrystalClear ProCam v${VNAME:-4.8.0} - multi-frame Crystal engine for photo, portrait, night and 10x zoom"
+          }
+          JSON
+
+      - name: Publish Latest OTA Release
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: M51 CrystalClear ProCam Latest OTA
+          body: Automated GitHub Actions build with OTA manifest and latest APK.
+          make_latest: true
+          files: |
+            dist/M51CrystalClearPro-latest.apk
+            dist/ota-manifest.json
