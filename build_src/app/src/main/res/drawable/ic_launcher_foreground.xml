@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer matte anodized lens barrel -->
+    <path
+        android:pathData="M54,18 A36,36 0 1,0 54,90 A36,36 0 1,0 54,18 Z"
+        android:fillColor="#14171D" />
+
+    <!-- Brushed gold outer accent ring (#F5B800) -->
+    <path
+        android:pathData="M54,20 A34,34 0 1,0 54,88 A34,34 0 1,0 54,20 Z"
+        android:strokeWidth="2.8"
+        android:strokeColor="#F5B800"
+        android:fillColor="#00000000" />
+
+    <!-- Fine machined inner metallic bezel -->
+    <path
+        android:pathData="M54,25 A29,29 0 1,0 54,83 A29,29 0 1,0 54,25 Z"
+        android:fillColor="#1C2028"
+        android:strokeWidth="1.0"
+        android:strokeColor="#3A4150" />
+
+    <!-- Mechanical aperture ring recess -->
+    <path
+        android:pathData="M54,29 A25,25 0 1,0 54,79 A25,25 0 1,0 54,29 Z"
+        android:fillColor="#0C0E12" />
+
+    <!-- 6 Dark Mechanical Aperture Blades -->
+    <path
+        android:pathData="M54,29 L68,36 L58,47 L46,35 Z"
+        android:fillColor="#1D222B"
+        android:strokeWidth="0.6"
+        android:strokeColor="#2F3746" />
+    <path
+        android:pathData="M75,41 L78,56 L63,56 L61,44 Z"
+        android:fillColor="#181C24"
+        android:strokeWidth="0.6"
+        android:strokeColor="#2F3746" />
+    <path
+        android:pathData="M75,67 L62,77 L56,64 L66,57 Z"
+        android:fillColor="#1D222B"
+        android:strokeWidth="0.6"
+        android:strokeColor="#2F3746" />
+    <path
+        android:pathData="M54,79 L40,72 L50,61 L62,73 Z"
+        android:fillColor="#181C24"
+        android:strokeWidth="0.6"
+        android:strokeColor="#2F3746" />
+    <path
+        android:pathData="M33,67 L30,52 L45,52 L47,64 Z"
+        android:fillColor="#1D222B"
+        android:strokeWidth="0.6"
+        android:strokeColor="#2F3746" />
+    <path
+        android:pathData="M33,41 L46,31 L52,44 L42,51 Z"
+        android:fillColor="#181C24"
+        android:strokeWidth="0.6"
+        android:strokeColor="#2F3746" />
+
+    <!-- Multi-coated sapphire/emerald central optical glass element -->
+    <path android:pathData="M54,37 A17,17 0 1,0 54,71 A17,17 0 1,0 54,37 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="49"
+                android:centerY="48"
+                android:gradientRadius="20">
+                <item android:offset="0.0" android:color="#19E6B8" />
+                <item android:offset="0.38" android:color="#1B66D1" />
+                <item android:offset="0.78" android:color="#0A1B38" />
+                <item android:offset="1.0" android:color="#05070B" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Inner dark pupil -->
+    <path
+        android:pathData="M54,46 A8,8 0 1,0 54,62 A8,8 0 1,0 54,46 Z"
+        android:fillColor="#06080D" />
+
+    <!-- Sapphire & Emerald optical glass specular reflections -->
+    <path
+        android:pathData="M45,44 A4.2,4.2 0 1,0 51,48 A4.2,4.2 0 1,0 45,44 Z"
+        android:fillColor="#CCFFFFFF" />
+    <path
+        android:pathData="M61,60 A2.2,2.2 0 1,0 64,62 A2.2,2.2 0 1,0 61,60 Z"
+        android:fillColor="#8828F0B4" />
+    <path
+        android:pathData="M59,42 A1.5,1.5 0 1,0 61,44 A1.5,1.5 0 1,0 59,42 Z"
+        android:fillColor="#9958B0FF" />
+</vector>
