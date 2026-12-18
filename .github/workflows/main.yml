@@ -46,13 +46,13 @@ jobs:
           chmod +x ./gradlew
           ./gradlew assembleDebug --no-daemon --stacktrace
           mkdir -p ../dist
-          cp app/build/outputs/apk/debug/app-debug.apk ../dist/M51-CrystalClear-ProCam-v4.8.0.apk
+          cp app/build/outputs/apk/debug/app-debug.apk ../dist/M51-CrystalClear-ProCam-v4.8.1.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: M51-CrystalClear-ProCam-v4.8.0
-          path: dist/M51-CrystalClear-ProCam-v4.8.0.apk
+          name: M51-CrystalClear-ProCam-v4.8.1
+          path: dist/M51-CrystalClear-ProCam-v4.8.1.apk
           if-no-files-found: error
 
       - name: Publish Versioned Release
@@ -60,24 +60,24 @@ jobs:
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.8.0-${{ github.run_number }}
-          name: M51 CrystalClear ProCam v4.8.0 (Build ${{ github.run_number }})
-          files: dist/M51-CrystalClear-ProCam-v4.8.0.apk
+          tag_name: v4.8.1-${{ github.run_number }}
+          name: M51 CrystalClear ProCam v4.8.1 (Build ${{ github.run_number }})
+          files: dist/M51-CrystalClear-ProCam-v4.8.1.apk
 
       # The in-app OtaUpdateManager polls releases/latest for this manifest.
       - name: Prepare Latest OTA Manifest
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         continue-on-error: true
         run: |
-          cp dist/M51-CrystalClear-ProCam-v4.8.0.apk dist/M51CrystalClearPro-latest.apk
+          cp dist/M51-CrystalClear-ProCam-v4.8.1.apk dist/M51CrystalClearPro-latest.apk
           VCODE=$(grep -E 'versionCode\s*=' build_src/app/build.gradle.kts | head -n1 | grep -oE '[0-9]+')
           VNAME=$(grep -E 'versionName\s*=' build_src/app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
           cat <<JSON > dist/ota-manifest.json
           {
-            "versionCode": ${VCODE:-28},
-            "versionName": "${VNAME:-4.8.0}",
+            "versionCode": ${VCODE:-29},
+            "versionName": "${VNAME:-4.8.1}",
             "apkUrl": "https://github.com/${{ github.repository }}/releases/download/latest/M51CrystalClearPro-latest.apk",
-            "changelog": "M51 CrystalClear ProCam v${VNAME:-4.8.0} - multi-frame Crystal engine for photo, portrait, night and 10x zoom"
+            "changelog": "M51 CrystalClear ProCam v${VNAME:-4.8.1} - multi-frame Crystal engine for photo, portrait, night and 10x zoom"
           }
           JSON
 

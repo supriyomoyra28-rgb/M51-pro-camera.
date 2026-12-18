@@ -128,7 +128,8 @@ class Camera2Controller(
 
     /**
      * Hardware-JPEG burst collector. The M51 HAL accepts short JPEG bursts on the guaranteed
-     * reliable jpegReader surface (only YUV captureBurst deadlocks), so Photo / Portrait /
+     * reliable jpegReader surface (captureBurst itself deadlocks this HAL - see startJpegBurst),
+     * so Photo / Portrait /
      * Night / Crystal-Zoom all shoot N still frames and let [MultiFrameJpegEngine] fuse them.
      * `expected` is mutable so a HAL burst rejection can degrade to a single frame in place.
      */
@@ -587,10 +588,19 @@ class Camera2Controller(
                         // original acquireLatestImage() so a late frame from a timed-out capture
                         // can never be mistaken for the next photo.
                         val armedBurst = pendingJpegBurst
-                        val img = if (armedBurst != null) {
-                            reader.acquireNextImage()
-                        } else {
-                            reader.acquireLatestImage()
+                        // Never let an acquire throw out of this callback: an exception here
+                        // kills the reader handler thread and every later JPEG with it. A burst
+                        // wants acquireNextImage() so intermediate frames are not discarded;
+                        // single-shot keeps acquireLatestImage() so a late frame from a timed
+                        // out capture can never be mistaken for the next photo.
+                        val img = try {
+                            if (armedBurst != null) {
+                                reader.acquireNextImage()
+                            } else {
+                                reader.acquireLatestImage()
+                            }
+                        } catch (_: Throwable) {
+                            null
                         }
                         if (img != null) {
                             val bytes = try {
@@ -741,7 +751,7 @@ class Camera2Controller(
         }
     }
 
-    private fun applyRepeatingPreviewRequest() {
+    private fun applyRepeatingPreviewRequest(attempt: Int = 0) {
         val session = captureSession ?: return
         val device = cameraDevice ?: return
         val surface = previewSurface ?: return
@@ -757,25 +767,53 @@ class Camera2Controller(
                 }
                 session.setRepeatingRequest(builder.build(), previewCallback, handler)
             } catch (_: Exception) {
+                // abortCaptures() is asynchronous: the session rejects setRepeatingRequest while
+                // it is still tearing down. v4.7.6 swallowed that rejection once, which is how a
+                // single timed-out shot could leave the viewfinder permanently dead - the classic
+                // stuck camera. Back off and try again; the preview must always come back.
+                if (attempt < 6) {
+                    handler.postDelayed({ applyRepeatingPreviewRequest(attempt + 1) }, 70L * (attempt + 1))
+                }
             }
         }
     }
 
     private fun captureInstantPhoto() {
         if (!isCapturing.compareAndSet(false, true)) return
-        executeStillCapture(applyPortraitBokeh = false)
+        try {
+            executeStillCapture(applyPortraitBokeh = false)
+        } catch (t: Throwable) {
+            releaseStuckShutter("Capture failed", t)
+        }
     }
 
     private fun capturePortraitShot() {
         if (!isCapturing.compareAndSet(false, true)) return
-        executeStillCapture(applyPortraitBokeh = true)
+        try {
+            executeStillCapture(applyPortraitBokeh = true)
+        } catch (t: Throwable) {
+            releaseStuckShutter("Portrait capture failed", t)
+        }
+    }
+
+    /**
+     * Last-resort recovery. Anything thrown between the isCapturing CAS and the capture
+     * coroutine taking ownership would otherwise leave the flag latched true, and the shutter
+     * would be dead for the rest of the session - the classic "camera stuck, picture won't
+     * click" failure. Reset every piece of capture state and bring the preview back.
+     */
+    private fun releaseStuckShutter(label: String, cause: Throwable) {
+        runCatching { clearProcessingStatusAndUnlockShutter(completedOk = false) }
+        val reason = cause.message?.takeIf { it.isNotBlank() } ?: "retry"
+        onError("$label: $reason")
     }
 
     /**
      * Issues a short hardware JPEG burst on the guaranteed-reliable jpegReader surface.
      * Frames are collected by the ImageReader listener into [JpegBurstState]; if the HAL
-     * rejects captureBurst outright the state degrades to `expected = 1` and a single
+     * rejects the frames outright the state degrades to `expected = 1` and a single
      * still capture is fired instead, so a shot can never be lost to burst intolerance.
+     * The frames are issued as individual session.capture() calls, never session.captureBurst().
      */
     private fun startJpegBurst(
         session: CameraCaptureSession,
@@ -830,19 +868,25 @@ class Camera2Controller(
                         }
                     }.build()
                 }
-                session.captureBurst(
-                    requests,
-                    object : CameraCaptureSession.CaptureCallback() {
-                        override fun onCaptureCompleted(
-                            session: CameraCaptureSession,
-                            request: CaptureRequest,
-                            result: TotalCaptureResult
-                        ) {
-                            if (state.anchorResult == null) state.anchorResult = result
-                        }
-                    },
-                    handler
-                )
+                // NEVER session.captureBurst() on this device. The M51 Camera2 HAL carries a
+                // long-standing deadlock inside its burst pipeline - the very one that forced
+                // needsYuvBurst() to hard-return false - and firing a JPEG captureBurst wedges
+                // the whole camera: preview freezes and no further picture can be taken.
+                // Issuing the frames as N ordinary session.capture() calls back-to-back goes
+                // through the single-capture path v4.7.6 has always used, which is the one
+                // thing this HAL is known to handle. AE/AWB lock keeps the frames identical.
+                val anchorCallback = object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        if (state.anchorResult == null) state.anchorResult = result
+                    }
+                }
+                for (request in requests) {
+                    session.capture(request, anchorCallback, handler)
+                }
             } catch (e: Exception) {
                 // HAL refused the burst: degrade to a single still so the shot still lands.
                 val alreadyDone = synchronized(jpegBurstLock) { state.completed }
@@ -1518,6 +1562,15 @@ class Camera2Controller(
      */
     private fun captureHardwareNightSight() {
         if (!isCapturing.compareAndSet(false, true)) return
+        try {
+            startNightCapture()
+        } catch (t: Throwable) {
+            releaseStuckShutter("Night capture failed", t)
+        }
+    }
+
+    /** Night body. Owns no shutter flag - [captureHardwareNightSight] does that around it. */
+    private fun startNightCapture() {
         val session = captureSession
         val device = cameraDevice
         val profile = activeProfile
