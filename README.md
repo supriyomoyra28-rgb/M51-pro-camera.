@@ -3,7 +3,14 @@
 A Camera2 pro-camera built specifically for the **Samsung Galaxy M51** (Snapdragon 730G,
 64 MP ISOCELL GW1 main sensor with **no OIS and no telephoto lens**).
 
-**Current version: 4.8.0** — the *Crystal multi-frame* release.
+**Current version: 4.8.1** — the *Crystal multi-frame* release.
+
+> **4.8.1 is a required fix over 4.8.0.** 4.8.0 issued its multi-frame burst with
+> `session.captureBurst()`, which wedges the Galaxy M51 Camera2 HAL (the same deadlock that
+> already forces `needsYuvBurst()` to return `false`). Symptom: preview freezes and the
+> shutter stops taking pictures. 4.8.1 issues the identical frames as N ordinary
+> `session.capture()` calls, and the viewfinder restart is now retried instead of silently
+> swallowed, so a timed-out shot can no longer leave the camera dead.
 
 ## Modes
 
