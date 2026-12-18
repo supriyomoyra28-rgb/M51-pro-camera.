@@ -582,23 +582,23 @@ class Camera2Controller(
                     targetJpegSize.width, targetJpegSize.height, ImageFormat.JPEG, 8
                 ).apply {
                     setOnImageAvailableListener({ reader ->
-                        // One acquire per callback (the reader posts once per queued image).
-                        // Burst mode must take frames strictly in order - acquireLatestImage()
-                        // would discard intermediate frames - while single-shot mode keeps the
-                        // original acquireLatestImage() so a late frame from a timed-out capture
-                        // can never be mistaken for the next photo.
-                        val armedBurst = pendingJpegBurst
-                        // Never let an acquire throw out of this callback: an exception here
-                        // kills the reader handler thread and every later JPEG with it. A burst
-                        // wants acquireNextImage() so intermediate frames are not discarded;
-                        // single-shot keeps acquireLatestImage() so a late frame from a timed
-                        // out capture can never be mistaken for the next photo.
+                        // ALWAYS acquireLatestImage() here, never acquireNextImage().
+                        //
+                        // acquireNextImage() BLOCKS when the queue is empty. There is a real
+                        // path to an empty queue inside this callback: if two JPEGs are ever
+                        // queued at once (a late frame from a timed-out shot plus the next
+                        // photo), acquireLatestImage() consumes both, but the second listener
+                        // invocation is already posted - and when it runs there is nothing
+                        // left to acquire. On the burst path that would hang this handler
+                        // thread forever, no further JPEG would ever reach the app, and the
+                        // camera would be permanently dead: the exact "stuck, picture won't
+                        // click" failure we are fixing.
+                        //
+                        // acquireLatestImage() returns null instead of blocking, so the worst
+                        // case is a dropped frame - which the burst collector and
+                        // awaitJpegBurst's idle escape are both built to absorb.
                         val img = try {
-                            if (armedBurst != null) {
-                                reader.acquireNextImage()
-                            } else {
-                                reader.acquireLatestImage()
-                            }
+                            reader.acquireLatestImage()
                         } catch (_: Throwable) {
                             null
                         }
@@ -697,7 +697,11 @@ class Camera2Controller(
                     profile.rawSize.width, profile.rawSize.height, ImageFormat.RAW_SENSOR, 2
                 ).apply {
                     setOnImageAvailableListener({ reader ->
-                        val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
+                        // Same rule as the JPEG reader: this listener runs on the shared
+                        // readerHandler, so an acquireNextImage() that blocked here would stop
+                        // JPEG delivery too and kill every later photo. RAW only ever keeps one
+                        // frame (pendingRawFrame), so latest-is-correct anyway.
+                        val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
                         val deferred = pendingRawFrame
                         if (deferred != null && !deferred.isCompleted) {
                             pendingRawImageRef = img
@@ -939,8 +943,28 @@ class Camera2Controller(
 
     /** Waits for a burst, then degrades gracefully to whatever frames actually arrived. */
     private suspend fun awaitJpegBurst(state: JpegBurstState, waitMs: Long): List<ByteArray> {
-        val got = withTimeoutOrNull(waitMs) { state.deferred.await() }
-            ?: synchronized(jpegBurstLock) { state.frames.toList() }
+        // Wait for the full plan, but do not sit out the whole budget once the frames have
+        // stopped coming: a HAL that silently drops one frame used to cost the user the entire
+        // timeout before anything happened. Inter-frame spacing on this device is 150-300ms, so
+        // 900ms of silence means the rest are not coming - fuse what landed and move on.
+        val deadlineMs = System.currentTimeMillis() + waitMs
+        var lastCount = -1
+        var lastChangeMs = System.currentTimeMillis()
+        while (true) {
+            val remaining = deadlineMs - System.currentTimeMillis()
+            if (remaining <= 0L) break
+            val complete = withTimeoutOrNull(minOf(remaining, 250L)) { state.deferred.await() }
+            if (complete != null) return complete
+            val seen = synchronized(jpegBurstLock) { state.frames.size }
+            val now = System.currentTimeMillis()
+            if (seen != lastCount) {
+                lastCount = seen
+                lastChangeMs = now
+            } else if (seen > 0 && now - lastChangeMs >= 900L) {
+                break
+            }
+        }
+        val got = synchronized(jpegBurstLock) { state.frames.toList() }
         if (got.isEmpty()) {
             // Nothing at all reached the reader: surface a clean, retryable failure.
             error("No frames arrived - hold steady and retry")
